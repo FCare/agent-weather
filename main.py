@@ -1,9 +1,11 @@
 import asyncio
+import json
 import logging
 import os
 import sys
 
 import aiohttp
+import openai
 from nexus_client import NexusClient
 
 logging.basicConfig(
@@ -18,6 +20,9 @@ MQTT_HOST = os.environ["MQTT_HOST"]
 MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
 SERVICE_USERNAME = os.environ["MQTT_SERVICE_USERNAME"]
 SERVICE_API_KEY = os.environ["MQTT_SERVICE_API_KEY"]
+LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://thebrain.caronboulme.fr/v1")
+LLM_MODEL = os.environ.get("LLM_MODEL", "qwen3-vl-8b-instruct")
+LLAMACPP_API_KEY = os.environ["LLAMACPP_API_KEY"]
 
 AGENT_NAME = "weather"
 
@@ -36,6 +41,101 @@ WEATHER_DESCRIPTIONS = {
     85: "Averses de neige légères", 86: "Averses de neige fortes",
     95: "Orage", 96: "Orage avec grêle légère", 99: "Orage avec grêle forte",
 }
+
+DETAIL_SYSTEM_PROMPTS = {
+    1: (
+        "Résume la météo en UNE seule phrase très courte et naturelle, à l'oral. "
+        "Exemple : 'Beau temps toute la journée à Paris, 18 degrés' ou "
+        "'Ensoleillé le matin à Lyon, averses l'après-midi, 14 degrés'. "
+        "Pas de données techniques brutes, pas de pourcentages ni de vitesse de vent."
+    ),
+    2: (
+        "Tu présentes la météo à la radio, style France Inter. "
+        "Rédige un bulletin naturel et fluide en 2 à 3 phrases. "
+        "Inclus les températures, l'ambiance générale et le vent si notable. "
+        "Ton oral uniquement, pas de liste ni de tirets."
+    ),
+    3: (
+        "Tu es météorologue professionnel. "
+        "Rédige un rapport météo complet en langage naturel : conditions actuelles, "
+        "température et ressenti, humidité, précipitations, vent, "
+        "et prévisions jour par jour si disponibles. "
+        "Reste oral et lisible, sans liste ni tirets."
+    ),
+}
+
+REPORT_TOOL = [{
+    "type": "function",
+    "function": {
+        "name": "report_weather",
+        "description": "Deliver the weather report as a natural spoken sentence or paragraph.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "report": {
+                    "type": "string",
+                    "description": "The weather report in French, natural spoken language.",
+                }
+            },
+            "required": ["report"],
+        },
+    },
+}]
+
+
+def _build_weather_text(results: list[dict]) -> str:
+    lines = []
+    for r in results:
+        if "error" in r:
+            lines.append(f"{r.get('location', '?')} : données indisponibles ({r['error']})")
+            continue
+        unit = r.get("units", {}).get("temperature", "°C")
+        c = r["current"]
+        lines.append(
+            f"{r['location']} ({r.get('country', '')}) :\n"
+            f"  Conditions : {c['description']}\n"
+            f"  Température : {c['temperature']}{unit} (ressenti {c['feels_like']}{unit})\n"
+            f"  Humidité : {c['humidity']}%\n"
+            f"  Précipitations : {c['precipitation']} mm\n"
+            f"  Vent : {c['wind_speed']} km/h"
+        )
+        forecast = r.get("forecast")
+        if forecast:
+            lines.append("  Prévisions :")
+            for day in forecast:
+                lines.append(
+                    f"    {day['date']} : {day['description']}, "
+                    f"{day['temperature_max']}{unit} / {day['temperature_min']}{unit}, "
+                    f"vent {day['wind_speed']} km/h"
+                )
+    return "\n".join(lines)
+
+
+def _synthesize_weather_sync(results: list[dict], detail_level: int) -> str:
+    system_prompt = DETAIL_SYSTEM_PROMPTS.get(detail_level, DETAIL_SYSTEM_PROMPTS[2])
+    weather_text = _build_weather_text(results)
+    logger.info(f"Synthèse météo (level={detail_level}) — données:\n{weather_text}")
+    try:
+        client = openai.OpenAI(api_key=LLAMACPP_API_KEY, base_url=LLM_BASE_URL)
+        resp = client.chat.completions.create(
+            model=LLM_MODEL,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": weather_text},
+            ],
+            tools=REPORT_TOOL,
+            tool_choice="required",
+        )
+        tool_calls = resp.choices[0].message.tool_calls
+        if not tool_calls:
+            logger.warning("Synthèse météo: pas de tool call, fallback données brutes")
+            return weather_text
+        report = json.loads(tool_calls[0].function.arguments).get("report", "")
+        logger.info(f"Synthèse météo — report={report!r}")
+        return report or weather_text
+    except Exception as e:
+        logger.error(f"Synthèse météo échouée: {e}")
+        return weather_text
 
 
 def _round(value, decimals=0):
@@ -183,13 +283,15 @@ async def on_user_connected(topic: str, payload):
                         "locations": ["Paris", "Marseille"],
                         "include_forecast": False,
                         "temperature_unit": "celsius",
+                        "detail_level": 2,
                     },
                 },
                 {
                     "topic": result_topic,
-                    "description": "Résultats météo pour les villes demandées",
+                    "description": "Rapport météo synthétisé pour les villes demandées. Utiliser le champ 'report' pour répondre à l'utilisateur.",
                     "access": "read",
                     "format": {
+                        "report": "string",
                         "results": [
                             {
                                 "location": "string",
@@ -203,7 +305,7 @@ async def on_user_connected(topic: str, payload):
                                     "description": "string",
                                 },
                             }
-                        ]
+                        ],
                     },
                 },
             ],
@@ -221,7 +323,6 @@ async def on_user_connected(topic: str, payload):
         if not isinstance(p, dict):
             return
 
-        # Support both "locations" (list) and "location" (single string)
         locations = p.get("locations") or ([p["location"]] if p.get("location") else [])
         if not locations:
             logger.warning(f"[{username}] Requête météo sans location")
@@ -231,8 +332,11 @@ async def on_user_connected(topic: str, payload):
         temperature_unit = p.get("temperature_unit", "celsius")
         if temperature_unit not in ("celsius", "fahrenheit"):
             temperature_unit = "celsius"
+        detail_level = int(p.get("detail_level", 2))
+        if detail_level not in (1, 2, 3):
+            detail_level = 2
 
-        logger.info(f"[{username}] Requête météo: {locations}, forecast={include_forecast}, unit={temperature_unit}")
+        logger.info(f"[{username}] Requête météo: {locations}, forecast={include_forecast}, unit={temperature_unit}, level={detail_level}")
 
         async with aiohttp.ClientSession() as session:
             tasks = [
@@ -241,7 +345,10 @@ async def on_user_connected(topic: str, payload):
             ]
             results = await asyncio.gather(*tasks)
 
-        await nexus.publish(result_topic, {"results": list(results)})
+        loop = asyncio.get_event_loop()
+        report = await loop.run_in_executor(None, _synthesize_weather_sync, list(results), detail_level)
+
+        await nexus.publish(result_topic, {"report": report, "results": list(results)})
         logger.info(f"[{username}] Météo publiée sur {result_topic} ({len(results)} ville(s))")
 
     nexus.subscribe(request_topic, on_weather_request)
