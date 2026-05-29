@@ -12,9 +12,20 @@ services:
       LLM_BASE_URL: ${LLM_BASE_URL}
       LLM_MODEL: ${LLM_MODEL:-qwen3-vl-8b-instruct}
       LLAMACPP_API_KEY: ${LLAMACPP_API_KEY}
+      CACHE_FILE: /data/cache.json
+      CITY_COUNTER_INITIAL: ${CITY_COUNTER_INITIAL:-30}
+      CACHE_MAX_AGE_SECONDS: ${CACHE_MAX_AGE_SECONDS:-7200}
+      CACHE_REFRESH_INTERVAL: ${CACHE_REFRESH_INTERVAL:-7200}
+      COUNTER_DECREMENT_INTERVAL: ${COUNTER_DECREMENT_INTERVAL:-86400}
+    volumes:
+      - weather-cache:/data
     networks:
       - ansible
     restart: unless-stopped
+
+volumes:
+  weather-cache:
+    driver: local
 
 networks:
   ansible:
