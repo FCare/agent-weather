@@ -1,0 +1,2 @@
+git+https://github.com/FCare/nexus-client.git@master
+aiohttp>=3.8.0
