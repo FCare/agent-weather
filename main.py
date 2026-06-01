@@ -526,7 +526,11 @@ async def on_user_connected(topic: str, payload, cache: CityCache):
             "topics": [
                 {
                     "topic": request_topic,
-                    "description": "Requête météo pour une ou plusieurs villes",
+                    "description": (
+                        "Météo actuelle ou prévisions pour une ou plusieurs villes. "
+                        "Utiliser pour toute question sur la météo, la température, la pluie, le vent, "
+                        "les prévisions des prochains jours, ou les conditions climatiques d'un lieu."
+                    ),
                     "access": "write",
                     "response_topic": result_topic,
                     "format": {
