@@ -551,6 +551,42 @@ async def on_user_connected(topic: str, payload, cache: CityCache):
                     },
                 },
             ],
+            "intents": [
+                {
+                    "name": "weather.current",
+                    "description": "Météo actuelle pour une ville ou un lieu",
+                    "examples": [
+                        "Quel temps fait-il à Paris ?",
+                        "Il fait combien à Lyon ?",
+                        "Météo de Bordeaux",
+                        "Quelle est la température à Nice ?",
+                        "Est-ce qu'il fait beau à Nantes ?",
+                        "Conditions météo à Strasbourg",
+                        "Quel temps à Marseille ?",
+                        "Météo actuelle de Londres",
+                        "Donne-moi la météo de Tokyo",
+                        "Température extérieure à Toulouse",
+                    ],
+                    "payload": {"location": "{city}"},
+                },
+                {
+                    "name": "weather.forecast",
+                    "description": "Prévisions météo pour les prochains jours ou la semaine",
+                    "examples": [
+                        "Quel temps fera-t-il demain à Paris ?",
+                        "Prévisions météo pour cette semaine à Lyon",
+                        "Météo des prochains jours à Bordeaux",
+                        "Va-t-il pleuvoir cette semaine à Nantes ?",
+                        "Prévisions pour le week-end à Nice",
+                        "Quel temps ce week-end à Toulouse ?",
+                        "Météo de la semaine à Marseille",
+                        "Est-ce qu'il va faire froid la semaine prochaine à Paris ?",
+                        "Prévisions sur 5 jours à Grenoble",
+                        "Météo pour les prochains jours à Londres",
+                    ],
+                    "payload": {"location": "{city}", "include_forecast": True},
+                },
+            ],
         }],
     )
     logger.info(f"[{username}] Topics déclarés sur {agent_topics_topic}")
