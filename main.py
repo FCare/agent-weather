@@ -6,7 +6,6 @@ import sys
 from datetime import datetime, timezone
 
 import aiohttp
-import openai
 from nexus_client import NexusClient
 
 logging.basicConfig(
@@ -21,9 +20,6 @@ MQTT_HOST = os.environ["MQTT_HOST"]
 MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
 SERVICE_USERNAME = os.environ["MQTT_SERVICE_USERNAME"]
 SERVICE_API_KEY = os.environ["MQTT_SERVICE_API_KEY"]
-LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://thebrain.caronboulme.fr/v1")
-LLM_MODEL = os.environ.get("LLM_MODEL", "qwen3-vl-8b-instruct")
-LLAMACPP_API_KEY = os.environ["LLAMACPP_API_KEY"]
 
 CACHE_FILE = os.environ.get("CACHE_FILE", "/data/cache.json")
 COUNTER_INITIAL = int(os.environ.get("CITY_COUNTER_INITIAL", "30"))
@@ -48,45 +44,23 @@ WEATHER_DESCRIPTIONS = {
     95: "Orage", 96: "Orage avec grêle légère", 99: "Orage avec grêle forte",
 }
 
-DETAIL_SYSTEM_PROMPTS = {
+PROMPT_ADDENDUMS = {
     1: (
-        "Résume la météo en UNE seule phrase très courte et naturelle, à l'oral. "
-        "Exemple : 'Beau temps toute la journée à Paris, 18 degrés' ou "
-        "'Ensoleillé le matin à Lyon, averses l'après-midi, 14 degrés'. "
-        "Pas de données techniques brutes, pas de pourcentages ni de vitesse de vent."
+        "Les données météo brutes sont dans le résultat de l'outil. "
+        "Réponds en une seule phrase très courte et naturelle à l'oral. "
+        "Pas de données techniques, juste l'essentiel."
     ),
     2: (
-        "Tu présentes la météo à la radio, style France Inter. "
-        "Rédige un bulletin naturel et fluide en 2 à 3 phrases. "
-        "Inclus les températures, l'ambiance générale et le vent si notable. "
-        "Ton oral uniquement, pas de liste ni de tirets."
+        "Les données météo brutes sont dans le résultat de l'outil. "
+        "Présente-les de façon fluide et naturelle, style radio. "
+        "2 à 3 phrases max, inclus température et ambiance générale."
     ),
     3: (
-        "Tu es météorologue professionnel. "
-        "Rédige un rapport météo complet en langage naturel : conditions actuelles, "
-        "température et ressenti, humidité, précipitations, vent, "
-        "et prévisions jour par jour si disponibles. "
-        "Reste oral et lisible, sans liste ni tirets."
+        "Les données météo brutes sont dans le résultat de l'outil. "
+        "Présente un bulletin météo complet et naturel : conditions actuelles, "
+        "températures, vent, et prévisions. Reste oral, sans liste."
     ),
 }
-
-REPORT_TOOL = [{
-    "type": "function",
-    "function": {
-        "name": "report_weather",
-        "description": "Deliver the weather report as a natural spoken sentence or paragraph.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "report": {
-                    "type": "string",
-                    "description": "The weather report in French, natural spoken language.",
-                }
-            },
-            "required": ["report"],
-        },
-    },
-}]
 
 
 # ---------------------------------------------------------------------------
@@ -137,7 +111,6 @@ class CityCache:
         return f"{name}|{country}"
 
     async def touch(self, name: str, country: str, lat: float, lon: float):
-        """Register or reset counter for a city (called on every user request)."""
         async with self._lock:
             key = self._key(name, country)
             entry = self._data.get(key, {})
@@ -154,32 +127,32 @@ class CityCache:
             self._save_sync()
         logger.info(f"Cache touch: {name} ({country}), compteur remis à {COUNTER_INITIAL}")
 
-    def get_fresh(self, name: str, country: str) -> dict | None:
-        """Return cached result+reports if fresh (< CACHE_MAX_AGE_SECONDS), else None."""
+    def get_fresh(self, name: str, country: str, include_forecast: bool = False) -> dict | None:
         entry = self._data.get(self._key(name, country), {})
-        last = entry.get("last_refreshed")
+        cache_key = "result_forecast" if include_forecast else "result"
+        last_key = "last_refreshed_forecast" if include_forecast else "last_refreshed"
+        last = entry.get(last_key)
         if not last or _seconds_since(last) > CACHE_MAX_AGE_SECONDS:
             return None
-        if "result" not in entry or "reports" not in entry:
+        if cache_key not in entry:
             return None
-        return {"result": entry["result"], "reports": entry["reports"]}
+        return {"result": entry[cache_key]}
 
-    async def store(self, name: str, country: str, result: dict, reports: dict):
-        """Store fresh weather data and pre-generated reports."""
+    async def store(self, name: str, country: str, result: dict, include_forecast: bool = False):
         async with self._lock:
             key = self._key(name, country)
             if key not in self._data:
                 return
-            self._data[key]["last_refreshed"] = _now_iso()
-            self._data[key]["result"] = result
-            self._data[key]["reports"] = reports
+            cache_key = "result_forecast" if include_forecast else "result"
+            last_key = "last_refreshed_forecast" if include_forecast else "last_refreshed"
+            self._data[key][last_key] = _now_iso()
+            self._data[key][cache_key] = result
             self._save_sync()
 
     def active_cities(self) -> list[dict]:
         return [v for v in self._data.values() if v.get("counter", 0) > 0]
 
     async def decrement_all(self):
-        """Decrement counters by 1, remove cities that hit 0."""
         async with self._lock:
             expired = [k for k, v in self._data.items() if v.get("counter", 1) - 1 <= 0]
             for key in expired:
@@ -301,33 +274,7 @@ def _build_weather_text(results: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def _synthesize_weather_sync(results: list[dict], detail_level: int) -> str:
-    system_prompt = DETAIL_SYSTEM_PROMPTS.get(detail_level, DETAIL_SYSTEM_PROMPTS[2])
-    weather_text = _build_weather_text(results)
-    try:
-        client = openai.OpenAI(api_key=LLAMACPP_API_KEY, base_url=LLM_BASE_URL)
-        resp = client.chat.completions.create(
-            model=LLM_MODEL,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": weather_text},
-            ],
-            tools=REPORT_TOOL,
-            tool_choice="required",
-        )
-        tool_calls = resp.choices[0].message.tool_calls
-        if not tool_calls:
-            return weather_text
-        report = json.loads(tool_calls[0].function.arguments).get("report", "")
-        logger.info(f"Synthèse météo (level={detail_level}) — {report!r}")
-        return report or weather_text
-    except Exception as e:
-        logger.error(f"Synthèse météo échouée: {e}")
-        return weather_text
-
-
 async def _fetch_and_cache_city(session: aiohttp.ClientSession, city: dict, cache: CityCache):
-    """Fetch current weather for a cached city and pre-generate all 3 report levels."""
     name = city["canonical_name"]
     country = city["country"]
     try:
@@ -341,13 +288,7 @@ async def _fetch_and_cache_city(session: aiohttp.ClientSession, city: dict, cach
             **weather,
             "units": {"temperature": "°C", "wind_speed": "km/h", "precipitation": "mm"},
         }
-        loop = asyncio.get_event_loop()
-        reports = {}
-        for level in (1, 2, 3):
-            reports[str(level)] = await loop.run_in_executor(
-                None, _synthesize_weather_sync, [result], level
-            )
-        await cache.store(name, country, result, reports)
+        await cache.store(name, country, result)
         logger.info(f"Cache mis à jour: {name} ({country}) — {result['current']['temperature']}°C, {result['current']['description']}")
     except Exception as e:
         logger.error(f"Erreur cache refresh {name}: {e}")
@@ -358,8 +299,6 @@ async def _fetch_and_cache_city(session: aiohttp.ClientSession, city: dict, cach
 # ---------------------------------------------------------------------------
 
 async def _cache_refresh_loop(cache: CityCache):
-    """Refresh weather for all active cached cities every CACHE_REFRESH_INTERVAL seconds."""
-    # Initial refresh at startup for pre-loaded cities
     cities = cache.active_cities()
     if cities:
         logger.info(f"Refresh initial: {len(cities)} ville(s) en cache")
@@ -377,9 +316,6 @@ async def _cache_refresh_loop(cache: CityCache):
 
 
 async def _counter_decrement_loop(cache: CityCache):
-    """Decrement city counters every COUNTER_DECREMENT_INTERVAL seconds.
-    On startup, catch up missed decrements based on elapsed time."""
-    # Catch-up: check if any counter was last decremented more than 24h ago
     cities = cache.active_cities()
     for city in cities:
         last = city.get("last_decremented")
@@ -389,7 +325,7 @@ async def _counter_decrement_loop(cache: CityCache):
                 logger.info(f"Rattrapage {days_missed} décrémentation(s) manquée(s) pour {city['canonical_name']}")
                 for _ in range(days_missed):
                     await cache.decrement_all()
-                break  # decrement_all handles all cities at once
+                break
 
     while True:
         await asyncio.sleep(COUNTER_DECREMENT_INTERVAL)
@@ -407,38 +343,23 @@ async def _handle_weather_request(
     detail_level: int,
     cache: CityCache,
 ) -> tuple[list[dict], str]:
-    """
-    Returns (results, report).
-    - For each city: serve from cache if fresh and no forecast requested, else fetch live.
-    - Single city, cache hit, no forecast → return pre-generated report (zero LLM call).
-    - Otherwise → synthesize report from results.
-    """
     results = []
-    all_from_cache = True
-    cached_reports: dict[str, str] = {}
 
     async with aiohttp.ClientSession() as session:
         for location in locations:
-            # Geocode to get canonical name + coords
             coords = await _geocode(session, location)
             if "error" in coords:
                 results.append({"location": location, "error": coords["error"]})
-                all_from_cache = False
                 continue
 
             name, country = coords["name"], coords["country"]
-
-            # Always update counter on request
             await cache.touch(name, country, coords["lat"], coords["lon"])
 
-            # Try cache (only for current conditions, not forecast)
-            cached = None if include_forecast else cache.get_fresh(name, country)
+            cached = cache.get_fresh(name, country, include_forecast)
             if cached:
                 logger.info(f"Cache hit: {name} ({country})")
                 results.append(cached["result"])
-                cached_reports[name] = cached["reports"].get(str(detail_level), "")
             else:
-                all_from_cache = False
                 weather = await _fetch_weather(session, coords["lat"], coords["lon"], include_forecast, temperature_unit)
                 if "error" in weather:
                     results.append({"location": name, "country": country, "error": weather["error"]})
@@ -451,41 +372,10 @@ async def _handle_weather_request(
                     "units": {"temperature": unit, "wind_speed": "km/h", "precipitation": "mm"},
                 }
                 results.append(result)
+                await cache.store(name, country, result, include_forecast)
 
-                # Update cache with fresh data (only current, no forecast)
-                if not include_forecast:
-                    loop = asyncio.get_event_loop()
-                    reports = {}
-                    for level in (1, 2, 3):
-                        reports[str(level)] = await loop.run_in_executor(
-                            None, _synthesize_weather_sync, [result], level
-                        )
-                    await cache.store(name, country, result, reports)
-                    cached_reports[name] = reports.get(str(detail_level), "")
-
-    # Build final report
-    if all_from_cache and len(locations) == 1 and locations[0] != locations[0]:
-        pass  # unreachable, kept for clarity
-
-    if all_from_cache and not include_forecast:
-        if len(results) == 1:
-            # Perfect cache hit: return pre-generated report directly
-            report = cached_reports.get(results[0]["location"], "")
-            if report:
-                logger.info("Réponse servie intégralement depuis le cache")
-                return results, report
-        else:
-            # Multi-city all cached: combine pre-generated reports
-            combined = " ".join(cached_reports.get(r["location"], "") for r in results if "error" not in r)
-            if combined.strip():
-                logger.info("Réponse multi-villes servie depuis le cache")
-                return results, combined
-
-    # Fallback: synthesize from results
-    loop = asyncio.get_event_loop()
-    valid_results = [r for r in results if "error" not in r]
-    report = await loop.run_in_executor(None, _synthesize_weather_sync, valid_results or results, detail_level)
-    return results, report
+    prompt_addendum = PROMPT_ADDENDUMS.get(detail_level, PROMPT_ADDENDUMS[2])
+    return results, prompt_addendum
 
 
 # ---------------------------------------------------------------------------
@@ -542,12 +432,11 @@ async def on_user_connected(topic: str, payload, cache: CityCache):
                 },
                 {
                     "topic": result_topic,
-                    "description": "Rapport météo synthétisé. Utiliser le champ 'report' pour répondre à l'utilisateur.",
+                    "description": "Données météo brutes. Le champ 'results' contient les données par ville.",
                     "access": "read",
                     "format": {
-                        "report": "string",
-                        "cached": "bool",
                         "results": [{"location": "string", "country": "string", "current": {}}],
+                        "prompt_addendum": "string",
                     },
                 },
             ],
@@ -580,9 +469,12 @@ async def on_user_connected(topic: str, payload, cache: CityCache):
 
         logger.info(f"[{username}] Requête: {locations}, forecast={include_forecast}, unit={temperature_unit}, level={detail_level}")
 
-        results, report = await _handle_weather_request(locations, include_forecast, temperature_unit, detail_level, cache)
+        results, prompt_addendum = await _handle_weather_request(locations, include_forecast, temperature_unit, detail_level, cache)
 
-        await nexus.publish(result_topic, {"report": report, "results": results})
+        await nexus.publish(result_topic, {
+            "results": results,
+            "prompt_addendum": prompt_addendum,
+        })
         logger.info(f"[{username}] Météo publiée ({len(results)} ville(s))")
 
     nexus.subscribe(request_topic, on_weather_request)
