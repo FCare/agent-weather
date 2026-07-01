@@ -28,7 +28,7 @@ CACHE_REFRESH_INTERVAL = int(os.environ.get("CACHE_REFRESH_INTERVAL", str(2 * 36
 COUNTER_DECREMENT_INTERVAL = int(os.environ.get("COUNTER_DECREMENT_INTERVAL", str(24 * 3600)))
 
 AGENT_NAME = "weather"
-_subscribed_users: set[str] = set()
+_subscribed_sessions: set[str] = set()
 
 WEATHER_DESCRIPTIONS = {
     0: "Ciel dégagé", 1: "Principalement dégagé", 2: "Partiellement nuageux", 3: "Couvert",
@@ -388,9 +388,10 @@ async def on_user_connected(topic: str, payload, cache: CityCache):
 
     username = payload.get("username")
     password = payload.get("password")
+    session_id = payload.get("session_id")
     private_topics = payload.get("private_topics", [])
 
-    if not username or not password:
+    if not username or not password or not session_id:
         return
 
     agent_topics_topic = None
@@ -404,8 +405,8 @@ async def on_user_connected(topic: str, payload, cache: CityCache):
         logger.warning(f"[{username}] agent_topics topic introuvable, skip")
         return
 
-    request_topic = f"users/{username}/weather/request"
-    result_topic = f"users/{username}/weather/result"
+    request_topic = f"users/{username}/{session_id}/weather/request"
+    result_topic = f"users/{username}/{session_id}/weather/result"
 
     nexus = NexusClient.from_api_key(VK_URL, MQTT_HOST, SERVICE_USERNAME, SERVICE_API_KEY, MQTT_PORT)
 
@@ -442,13 +443,13 @@ async def on_user_connected(topic: str, payload, cache: CityCache):
             ],
         }],
     )
-    logger.info(f"[{username}] Topics déclarés sur {agent_topics_topic}")
+    logger.info(f"[{username}/{session_id}] Topics déclarés sur {agent_topics_topic}")
 
-    if username in _subscribed_users:
-        logger.debug(f"[{username}] Déjà abonné, skip")
+    if session_id in _subscribed_sessions:
+        logger.debug(f"[{username}/{session_id}] Déjà abonné, skip")
         return
 
-    _subscribed_users.add(username)
+    _subscribed_sessions.add(session_id)
 
     async def on_weather_request(t: str, p):
         if not isinstance(p, dict):
@@ -475,11 +476,11 @@ async def on_user_connected(topic: str, payload, cache: CityCache):
             "results": results,
             "prompt_addendum": prompt_addendum,
         })
-        logger.info(f"[{username}] Météo publiée ({len(results)} ville(s))")
+        logger.info(f"[{username}/{session_id}] Météo publiée ({len(results)} ville(s))")
 
     nexus.subscribe(request_topic, on_weather_request)
     nexus.start_listening()
-    logger.info(f"[{username}] Abonné à {request_topic}")
+    logger.info(f"[{username}/{session_id}] Abonné à {request_topic}")
 
 
 async def main():
