@@ -475,7 +475,10 @@ async def on_user_connected(topic: str, payload, cache: CityCache):
                     "topic": request_topic,
                     "description": (
                         "Météo actuelle ou prévisions pour une ou plusieurs villes — "
-                        "température, pluie, vent, conditions, prévisions des prochains jours."
+                        "température, pluie, vent, conditions, prévisions des prochains jours. "
+                        "'locations' est OBLIGATOIRE : si l'utilisateur ne précise aucune ville "
+                        "('quel temps fait-il ?', 'la météo aujourd'hui'), vérifie D'ABORD son "
+                        "lieu de résidence habituel (search_preference) avant d'appeler ce topic."
                     ),
                     "access": "write",
                     "response_topic": result_topic,
@@ -513,6 +516,16 @@ async def on_user_connected(topic: str, payload, cache: CityCache):
         locations = p.get("locations") or ([p["location"]] if p.get("location") else [])
         if not locations:
             logger.warning(f"[{username}] Requête météo sans location")
+            # Publier une erreur plutôt que de laisser tomber silencieusement : sans réponse
+            # sur result_topic, l'appel write_topic de Joshua reste "deferred" indéfiniment
+            # — l'utilisateur ne voit jamais rien se passer (constaté en pratique : le LLM
+            # appelle parfois weather/request sans ville quand il ne résout pas 'chez moi'/
+            # 'aujourd'hui' via le profil, cf. description du topic).
+            await nexus.publish(result_topic, {
+                "results": [],
+                "error": "Aucune ville précisée. Vérifie le lieu de résidence habituel de "
+                         "l'utilisateur (search_preference) avant de réessayer, ou demande-lui.",
+            })
             return
 
         include_forecast = bool(p.get("include_forecast", False))
