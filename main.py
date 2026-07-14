@@ -178,23 +178,79 @@ def _round(value, decimals=0):
         return value
 
 
-async def _geocode(session: aiohttp.ClientSession, location: str) -> dict:
+async def _geocode_ban(session: aiohttp.ClientSession, location: str) -> dict | None:
+    """Géocodage via la Base Adresse Nationale (IGN/Etalab) — gratuit, sans clé, et
+    nettement plus robuste qu'Open-Meteo sur les noms de communes françaises composés dits
+    à l'oral (espaces au lieu de tirets, cf. 'Magny les hameaux'). France uniquement.
+    type=municipality est nécessaire : sans lui, une requête comme 'London' matche une RUE
+    française nommée d'après Jack London plutôt que de renvoyer 0 résultat (constaté en
+    pratique) — le filtre exclut les rues/adresses et ne laisse que les communes."""
     try:
         async with session.get(
-            "https://geocoding-api.open-meteo.com/v1/search",
-            params={"name": location, "count": 1, "language": "fr", "format": "json"},
-            timeout=aiohttp.ClientTimeout(total=30),
+            "https://api-adresse.data.gouv.fr/search/",
+            params={"q": location, "type": "municipality", "limit": 1},
+            timeout=aiohttp.ClientTimeout(total=15),
         ) as resp:
             resp.raise_for_status()
             data = await resp.json()
-            results = data.get("results", [])
-            if not results:
-                return {"error": f"Ville '{location}' non trouvée"}
-            r = results[0]
-            return {"lat": r["latitude"], "lon": r["longitude"], "name": r["name"], "country": r.get("country", "")}
+            features = data.get("features", [])
+            if not features:
+                return None
+            props = features[0]["properties"]
+            lon, lat = features[0]["geometry"]["coordinates"]
+            name = props.get("city") or props.get("name") or props.get("label")
+            return {"lat": lat, "lon": lon, "name": name, "country": "France"}
     except Exception as e:
-        logger.error(f"Géocodage échoué pour {location!r}: {e}")
-        return {"error": f"Erreur géocodage: {e}"}
+        logger.error(f"Géocodage BAN échoué pour {location!r}: {e}")
+        return None
+
+
+async def _geocode_once(session: aiohttp.ClientSession, query: str) -> dict | None:
+    """Une tentative de géocodage Open-Meteo. Retourne None (pas d'exception) si l'API
+    répond mais ne trouve rien, pour laisser _geocode essayer une variante — seule une
+    vraie erreur réseau/HTTP remonte comme exception."""
+    async with session.get(
+        "https://geocoding-api.open-meteo.com/v1/search",
+        params={"name": query, "count": 1, "language": "fr", "format": "json"},
+        timeout=aiohttp.ClientTimeout(total=30),
+    ) as resp:
+        resp.raise_for_status()
+        data = await resp.json()
+        results = data.get("results", [])
+        if not results:
+            return None
+        r = results[0]
+        return {"lat": r["latitude"], "lon": r["longitude"], "name": r["name"], "country": r.get("country", "")}
+
+
+async def _geocode(session: aiohttp.ClientSession, location: str) -> dict:
+    # BAN en priorité (communes françaises, y compris dites à l'oral sans tiret) ; pour
+    # tout le reste (villes étrangères, BAN ne couvre que la France) on retombe sur
+    # Open-Meteo, qui reste lui-même sensible espaces/tirets — on y retente donc aussi la
+    # substitution inverse avant d'abandonner.
+    ban_match = await _geocode_ban(session, location)
+    if ban_match:
+        return ban_match
+
+    variants = [location]
+    if " " in location:
+        variants.append(location.replace(" ", "-"))
+    elif "-" in location:
+        variants.append(location.replace("-", " "))
+
+    last_exception = None
+    for variant in variants:
+        try:
+            match = await _geocode_once(session, variant)
+            if match:
+                return match
+        except Exception as e:
+            last_exception = e
+            logger.error(f"Géocodage échoué pour {variant!r}: {e}")
+
+    if last_exception:
+        return {"error": f"Erreur géocodage: {last_exception}"}
+    return {"error": f"Ville '{location}' non trouvée"}
 
 
 async def _fetch_weather(session: aiohttp.ClientSession, lat: float, lon: float, include_forecast: bool, temperature_unit: str) -> dict:
