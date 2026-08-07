@@ -6,6 +6,7 @@ import sys
 from datetime import datetime, timezone
 
 import aiohttp
+import httpx
 from nexus_client import NexusClient
 
 logging.basicConfig(
@@ -15,11 +16,38 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-VK_URL = os.environ["VK_URL"]
 MQTT_HOST = os.environ["MQTT_HOST"]
 MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
-SERVICE_USERNAME = os.environ["MQTT_SERVICE_USERNAME"]
-SERVICE_API_KEY = os.environ["MQTT_SERVICE_API_KEY"]
+# Authentik OAuth (client credentials) — remplace l'ancienne clé API statique
+# MQTT_SERVICE_API_KEY, rejetée par mosquitto-auth-authentik qui exige un vrai JWT
+# Authentik (voir _new_nexus_client ci-dessous, même pattern qu'agent-news/wiki-agent).
+AUTHENTIK_URL = os.environ.get("AUTHENTIK_URL", "https://sso.caronboulme.fr")
+AUTHENTIK_CLIENT_ID = os.environ["AUTHENTIK_CLIENT_ID"]
+AUTHENTIK_CLIENT_SECRET = os.environ["AUTHENTIK_CLIENT_SECRET"]
+
+
+async def _new_nexus_client() -> NexusClient:
+    """Obtient un token OAuth Client Credentials via Authentik et construit un
+    NexusClient authentifié — mosquitto-auth-authentik valide le mot de passe MQTT
+    comme un JWT Authentik, un token frais est donc nécessaire à chaque connexion."""
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        resp = await client.post(
+            f"{AUTHENTIK_URL}/application/o/token/",
+            data={
+                "grant_type": "client_credentials",
+                "client_id": AUTHENTIK_CLIENT_ID,
+                "client_secret": AUTHENTIK_CLIENT_SECRET,
+            },
+        )
+        if resp.status_code != 200:
+            logger.error(f"Échec obtention token OAuth: {resp.status_code} {resp.text}")
+            raise RuntimeError("Cannot get OAuth token")
+        access_token = resp.json()["access_token"]
+
+    return await NexusClient.from_authentik_token(
+        AUTHENTIK_URL, MQTT_HOST, access_token,
+        AUTHENTIK_CLIENT_ID, AUTHENTIK_CLIENT_SECRET, MQTT_PORT,
+    )
 
 CACHE_FILE = os.environ.get("CACHE_FILE", "/data/cache.json")
 COUNTER_INITIAL = int(os.environ.get("CITY_COUNTER_INITIAL", "30"))
@@ -464,7 +492,7 @@ async def on_user_connected(topic: str, payload, cache: CityCache):
     request_topic = f"users/{username}/{session_id}/weather/request"
     result_topic = f"users/{username}/{session_id}/weather/result"
 
-    nexus = NexusClient.from_api_key(VK_URL, MQTT_HOST, SERVICE_USERNAME, SERVICE_API_KEY, MQTT_PORT)
+    nexus = await _new_nexus_client()
 
     await nexus.publish(
         agent_topics_topic,
@@ -511,40 +539,59 @@ async def on_user_connected(topic: str, payload, cache: CityCache):
 
     async def on_weather_request(t: str, p):
         if not isinstance(p, dict):
-            return
-
-        locations = p.get("locations") or ([p["location"]] if p.get("location") else [])
-        if not locations:
-            logger.warning(f"[{username}] Requête météo sans location")
-            # Publier une erreur plutôt que de laisser tomber silencieusement : sans réponse
-            # sur result_topic, l'appel write_topic de Joshua reste "deferred" indéfiniment
-            # — l'utilisateur ne voit jamais rien se passer (constaté en pratique : le LLM
-            # appelle parfois weather/request sans ville quand il ne résout pas 'chez moi'/
-            # 'aujourd'hui' via le profil, cf. description du topic).
+            logger.warning(f"[{username}] Payload météo invalide (pas un objet JSON): {p!r}")
+            # Sans réponse sur result_topic, l'appel write_topic de Joshua reste "deferred"
+            # indéfiniment — cf. bug agent-profiler / dispatch coroutine avalé silencieusement
+            # par asyncio.run_coroutine_threadsafe dans nexus_client (_on_message).
             await nexus.publish(result_topic, {
                 "results": [],
-                "error": "Aucune ville précisée. Vérifie le lieu de résidence habituel de "
-                         "l'utilisateur (search_preference) avant de réessayer, ou demande-lui.",
+                "error": "Malformed request payload: expected a JSON object.",
             })
             return
 
-        include_forecast = bool(p.get("include_forecast", False))
-        temperature_unit = p.get("temperature_unit", "celsius")
-        if temperature_unit not in ("celsius", "fahrenheit"):
-            temperature_unit = "celsius"
-        detail_level = int(p.get("detail_level", 2))
-        if detail_level not in (1, 2, 3):
-            detail_level = 2
+        try:
+            locations = p.get("locations") or ([p["location"]] if p.get("location") else [])
+            if not locations:
+                logger.warning(f"[{username}] Requête météo sans location")
+                # Publier une erreur plutôt que de laisser tomber silencieusement : sans réponse
+                # sur result_topic, l'appel write_topic de Joshua reste "deferred" indéfiniment
+                # — l'utilisateur ne voit jamais rien se passer (constaté en pratique : le LLM
+                # appelle parfois weather/request sans ville quand il ne résout pas 'chez moi'/
+                # 'aujourd'hui' via le profil, cf. description du topic).
+                await nexus.publish(result_topic, {
+                    "results": [],
+                    "error": "Aucune ville précisée. Vérifie le lieu de résidence habituel de "
+                             "l'utilisateur (search_preference) avant de réessayer, ou demande-lui.",
+                })
+                return
 
-        logger.info(f"[{username}] Requête: {locations}, forecast={include_forecast}, unit={temperature_unit}, level={detail_level}")
+            include_forecast = bool(p.get("include_forecast", False))
+            temperature_unit = p.get("temperature_unit", "celsius")
+            if temperature_unit not in ("celsius", "fahrenheit"):
+                temperature_unit = "celsius"
+            detail_level = int(p.get("detail_level", 2))
+            if detail_level not in (1, 2, 3):
+                detail_level = 2
 
-        results, prompt_addendum = await _handle_weather_request(locations, include_forecast, temperature_unit, detail_level, cache)
+            logger.info(f"[{username}] Requête: {locations}, forecast={include_forecast}, unit={temperature_unit}, level={detail_level}")
 
-        await nexus.publish(result_topic, {
-            "results": results,
-            "prompt_addendum": prompt_addendum,
-        })
-        logger.info(f"[{username}/{session_id}] Météo publiée ({len(results)} ville(s))")
+            results, prompt_addendum = await _handle_weather_request(locations, include_forecast, temperature_unit, detail_level, cache)
+
+            await nexus.publish(result_topic, {
+                "results": results,
+                "prompt_addendum": prompt_addendum,
+            })
+            logger.info(f"[{username}/{session_id}] Météo publiée ({len(results)} ville(s))")
+        except Exception as e:
+            # Toute exception non catchée ici serait silencieusement avalée par
+            # asyncio.run_coroutine_threadsafe dans nexus_client._on_message (le résultat du
+            # coroutine n'est jamais attendu/inspecté) : sans ce filet, l'appelant resterait
+            # bloqué en attente d'une réponse sur result_topic qui ne viendrait jamais.
+            logger.error(f"[{username}] Erreur inattendue lors du traitement de la requête météo: {e}")
+            await nexus.publish(result_topic, {
+                "results": [],
+                "error": f"Internal error while processing weather request: {e}",
+            })
 
     nexus.subscribe(request_topic, on_weather_request)
     nexus.start_listening()
@@ -557,7 +604,7 @@ async def main():
     asyncio.create_task(_cache_refresh_loop(cache))
     asyncio.create_task(_counter_decrement_loop(cache))
 
-    nexus = NexusClient.from_api_key(VK_URL, MQTT_HOST, SERVICE_USERNAME, SERVICE_API_KEY, MQTT_PORT)
+    nexus = await _new_nexus_client()
 
     async def _on_user_connected(topic: str, payload):
         await on_user_connected(topic, payload, cache)
