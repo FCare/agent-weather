@@ -471,11 +471,11 @@ async def on_user_connected(topic: str, payload, cache: CityCache):
         return
 
     username = payload.get("username")
-    password = payload.get("password")
+    authenticated = payload.get("authenticated")
     session_id = payload.get("session_id")
     private_topics = payload.get("private_topics", [])
 
-    if not username or not password or not session_id:
+    if not username or not authenticated or not session_id:
         return
 
     agent_topics_topic = None
